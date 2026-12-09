@@ -1,0 +1,19 @@
+# Évite la mise en pause du projet Supabase gratuit (inactivité d'environ 7 jours).
+# Envoie une simple requête de lecture tous les 3 jours. N'utilise AUCUN mot de passe :
+# seule la clé publique (publishable) est utilisée, et les règles de sécurité renvoient une liste vide.
+name: Garder Supabase actif
+on:
+  schedule:
+    - cron: "17 6 */3 * *"
+  workflow_dispatch:
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Requête vers Supabase
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" \
+            "https://uinxkchfhwyupxnpnvzr.supabase.co/rest/v1/records?select=id&limit=1" \
+            -H "apikey: sb_publishable_EJ1c1GTWOyGjhK1RQqZCow_KOux7TZe")
+          echo "Réponse Supabase : $code"
+          test "$code" -lt 500
