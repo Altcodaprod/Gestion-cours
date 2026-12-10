@@ -813,6 +813,10 @@ input[type=file]::file-selector-button:hover{background:var(--hover)}
 .az-rail a{color:var(--accent)}
 .az-rail span{color:var(--mut);opacity:.35;cursor:default}
 @media(max-width:640px){.az-body{grid-template-columns:minmax(0,1fr)}}
+
+.big-num{white-space:nowrap}
+.ring>div{min-width:0}
+@media(max-width:480px){.ring{gap:10px}.ring svg{width:46px;height:46px}.ring .big-num{font-size:clamp(20px,6.2vw,27px)}}
 </style>
 </head>
 <body>
@@ -4373,11 +4377,12 @@ function renderStudentList(){
   };
   let body,rail="";
   if(mode==="level"){
-    const rank=s=>{const i=LEVELS.indexOf(s.level||"");return i<0?LEVELS.length:i};
+    const ORD=["Terminale","1ère","2nde","3e","4e","5e","6e","BTS / Supérieur","Autre"];
+    const rank=s=>{const i=ORD.indexOf(s.level||"");return i<0?ORD.length:i};
     const groups={};
     list.forEach(s=>{const k=rank(s);(groups[k]=groups[k]||[]).push(s)});
     body=Object.keys(groups).map(Number).sort((a,b)=>a-b).map(k=>
-      `<div class="s-group"><span class="az-big sm">${k<LEVELS.length?LEVELS[k]:"Sans classe"}</span><i>${groups[k].length}</i></div>`+groups[k].map(item).join("")).join("");
+      `<div class="s-group"><span class="az-big sm">${k<ORD.length?ORD[k]:"Sans classe"}</span><i>${groups[k].length}</i></div>`+groups[k].map(item).join("")).join("");
   }else{
     const g={};list.forEach(s=>{const k=azKey(s.name);(g[k]=g[k]||[]).push(s)});
     const keys=Object.keys(g).sort((a,b)=>a==="#"?1:b==="#"?-1:a.localeCompare(b));
@@ -4637,9 +4642,76 @@ function startApp(){
 /* ===== Synchronisation en ligne (Supabase, sans bibliothèque) ===== */
 const SB_URL=(function(){try{return localStorage.getItem("sbUrlTest")}catch{return null}})()||"https://uinxkchfhwyupxnpnvzr.supabase.co";
 const SB_KEY="sb_publishable_EJ1c1GTWOyGjhK1RQqZCow_KOux7TZe";
-const SY={s:null,st:null,busy:false,again:false,t:null,err:"",uiMode:null,applying:false,firstRows:null,paused:false};
+const SY={s:null,st:null,busy:false,again:false,t:null,err:"",uiMode:null,applying:false,firstRows:null,paused:false,key:null,needKey:false};
 const SY_ARR={student:()=>students,lesson:()=>lessons,todo:()=>todos,payslip:()=>payslips};
 const syLocked=()=>!!(VAULT.meta&&!VAULT.key);
+
+/* ===== Chiffrement des données envoyées à Supabase (clé commune à tous les appareils) ===== */
+async function syDeriveKey(pass){
+  const uid=SY.s.user.id;
+  const salt=new Uint8Array(await crypto.subtle.digest("SHA-256",te.encode("gc-sync:"+uid)));
+  const base=await crypto.subtle.importKey("raw",te.encode(pass),"PBKDF2",false,["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",salt,iterations:600000},base,256));
+}
+async function syKeyStore(raw){
+  const uid=SY.s.user.id,b=b64e(raw);
+  try{
+    if(VAULT.meta){if(!VAULT.key)return;localStorage.setItem("syKey",JSON.stringify({uid,enc:await encStr(VAULT.key,b)}))}
+    else localStorage.setItem("syKey",JSON.stringify({uid,raw:b}));
+  }catch{}
+}
+async function syKeyGet(){
+  if(SY.key||!SY.s)return SY.key;
+  let o=null;try{o=JSON.parse(localStorage.getItem("syKey")||"null")}catch{}
+  if(!o||o.uid!==SY.s.user.id)return null;
+  try{
+    let b=o.raw;
+    if(o.enc){if(!VAULT.key)return null;b=await decObj(VAULT.key,o.enc)}
+    SY.key=await crypto.subtle.importKey("raw",b64d(b),"AES-GCM",false,["encrypt","decrypt"]);
+    if(o.raw&&VAULT.key)await syKeyStore(b64d(b));
+  }catch{}
+  return SY.key;
+}
+async function syDecryptRows(rows){
+  for(const r of rows){
+    if(!r.data||!r.data.enc)continue;
+    if(!SY.key){SY.needKey=true;throw new Error("needkey")}
+    try{r.data=await decObj(SY.key,r.data)}catch{throw new Error("badkey")}
+  }
+  return rows;
+}
+async function syEncObj(o){const b=await encStr(SY.key,JSON.stringify(o));return {enc:1,iv:b.iv,ct:b.ct}}
+function syEncSetup(){
+  const ask=SY.needKey;
+  openModal(ask?"Mot de passe de chiffrement":"Chiffrer mes données en ligne",
+   (ask?'<p class="note" style="margin-top:0">Tes données en ligne sont chiffrées. Saisis le mot de passe de chiffrement choisi sur ton premier appareil.</p>'
+       :'<p class="note" style="margin-top:0">Tes élèves, cours et fiches seront chiffrés <b>avant</b> d\'être envoyés : Supabase ne verra plus que du texte illisible. Choisis un mot de passe de chiffrement (différent de celui de ta connexion). <b>S\'il est perdu, les données en ligne sont irrécupérables</b> (celles de tes appareils restent). Mets d\'abord à jour l\'appli sur tous tes appareils.</p>')+
+   '<input type="password" id="syEncPw" placeholder="Mot de passe de chiffrement" autocomplete="new-password" style="width:100%;margin-bottom:8px">'+
+   (ask?"":'<input type="password" id="syEncPw2" placeholder="Répète le mot de passe" autocomplete="new-password" style="width:100%">'),
+   ask?"Déverrouiller":"Chiffrer",()=>{
+     const a=$("syEncPw").value,b=ask?a:$("syEncPw2").value;
+     const pb=ask?(a?"":"Saisis le mot de passe."):pwProblem(a,b);
+     if(pb){notify(pb);return false}
+     syEncApply(a);
+   });
+}
+async function syEncApply(pass){
+  if(!SY.s||SY.busy)return;
+  SY.busy=true;SY.err="";syUi();
+  try{
+    const raw=await syDeriveKey(pass);
+    const key=await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
+    const r=await (await syReq(SB_URL+"/rest/v1/records?select=kind,id,data&data->>enc=eq.1&limit=1")).json();
+    if(r.length){try{await decObj(key,r[0].data)}catch{SY.busy=false;notify("Mot de passe de chiffrement incorrect.");syUi();return}}
+    SY.key=key;SY.needKey=false;
+    await syKeyStore(raw);
+    for(const kind in SY_ARR)for(const o of SY_ARR[kind]()){if(o&&o.id!=null)SY.st.shadow[kind+":"+o.id]=""}
+    sySaveSt();
+    notify("Chiffrement activé : tes données en ligne sont en cours de chiffrement.","success");
+  }catch(e){SY.err=syErrMsg(e)}
+  finally{SY.busy=false;syUi()}
+  if(SY.key)syRun(true);
+}
 function syLoad(){
   try{SY.s=JSON.parse(localStorage.getItem("sbSession")||"null")}catch{SY.s=null}
   try{SY.st=JSON.parse(localStorage.getItem("sbState")||"null")}catch{SY.st=null}
@@ -4737,7 +4809,7 @@ async function syFetchAll(since){
     out.push(...rows);
     if(rows.length<PAGE)break;
   }
-  return out;
+  return await syDecryptRows(out);
 }
 function syMaxCursor(rows,old){
   let m=old?Date.parse(old):0,best=old||"1970-01-01T00:00:00.000Z";
@@ -4753,7 +4825,7 @@ async function syPush(){
     if(p.op==="del"){rows.push({user_id:uid,kind,id:Number(id),data:{},deleted:true});meta[k]={op:"del",t:p.t}}
     else{
       const o=syGet(kind,id);if(!o)continue;
-      rows.push({user_id:uid,kind,id:Number(id),data:o,deleted:false});meta[k]={op:"up",t:p.t,h:syHash(o)};
+      rows.push({user_id:uid,kind,id:Number(id),data:SY.key?await syEncObj(o):o,deleted:false});meta[k]={op:"up",t:p.t,h:syHash(o)};
     }
   }
   for(let i=0;i<rows.length;i+=300){
@@ -4828,6 +4900,7 @@ async function syRun(manual){
   SY.busy=true;SY.err="";SY.paused=false;syUi();
   try{
     if(!SY.st||SY.st.uid!==SY.s.user.id)syStateInit();
+    await syKeyGet();
     syDetect();
     const shadowN=Object.keys(SY.st.shadow).length;
     const dels=Object.values(SY.st.pending).filter(p=>p.op==="del").length;
@@ -4847,6 +4920,8 @@ async function syRun(manual){
 function syErrMsg(e){
   const m=String(e&&e.message||e);
   if(e&&e.name==="TypeError")return "Pas de connexion : la synchronisation reprendra toute seule.";
+  if(m==="needkey")return "Tes données en ligne sont chiffrées : saisis ton mot de passe de chiffrement (bouton ci-dessous).";
+  if(m==="badkey")return "Mot de passe de chiffrement incorrect ou données en ligne illisibles.";
   if(m==="auth")return "Connexion au serveur impossible pour l'instant.";
   if(/http 401|http 403/.test(m))return "Accès refusé par le serveur ("+m.replace(/^Error:\s*/,"").slice(0,170)+").";
   if(/http 404|PGRST205|relation/.test(m))return "Table introuvable : le script SQL a-t-il été exécuté dans Supabase ?";
@@ -4869,11 +4944,11 @@ async function syLogin(){
     if(!SY.st||SY.st.uid!==SY.s.user.id)syStateInit();
     SY.uiMode=null;SY.err="";syUi();
     syRun(true);
-  }catch(e){notify("Pas de connexion internet.")}
+  }catch(e){notify("Connexion impossible ("+((e&&e.name)||"erreur")+" : "+String((e&&e.message)||e).slice(0,90)+"). Vérifie ta connexion, un VPN ou un bloqueur de pub.")}
   finally{if(btn)btn.disabled=false}
 }
 function syLogout(){
-  askConfirm("Se déconnecter ? Les données restent sur cet appareil, mais ne seront plus synchronisées.",()=>{syDropSession("");notify("Déconnecté.","success")},"Se déconnecter");
+  askConfirm("Se déconnecter ? Les données restent sur cet appareil, mais ne seront plus synchronisées.",()=>{syDropSession("");SY.key=null;SY.needKey=false;try{localStorage.removeItem("syKey")}catch{}notify("Déconnecté.","success")},"Se déconnecter");
 }
 function syUi(){
   const info=$("syInfo"),act=$("syActions");
@@ -4888,15 +4963,17 @@ function syUi(){
   }
   const n=SY.st?Object.keys(SY.st.pending).length:0;
   const t=SY.st&&SY.st.last?" Dernière synchro : "+new Date(SY.st.last).toLocaleTimeString("fr-FR",{hour:"2-digit",minute:"2-digit"})+".":"";
-  info.textContent=(SY.busy?"Synchronisation en cours… ":"Connecté : "+SY.s.user.email+".")+t+(SY.paused?" En attente de ton choix (clique sur Synchroniser).":"")+(n?" "+n+" modification"+(n>1?"s":"")+" en attente.":"")+(SY.err?" ⚠ "+SY.err:"");
+  info.textContent=(SY.busy?"Synchronisation en cours… ":"Connecté : "+SY.s.user.email+".")+(SY.key?" 🔒 Données en ligne chiffrées.":"")+t+(SY.paused?" En attente de ton choix (clique sur Synchroniser).":"")+(n?" "+n+" modification"+(n>1?"s":"")+" en attente.":"")+(SY.err?" ⚠ "+SY.err:"");
   if(SY.uiMode!=="in"){
-    act.innerHTML='<button type="button" onclick="syRun(true)">Synchroniser</button><button type="button" class="secondary" onclick="syLogout()">Se déconnecter</button>';
+    act.innerHTML='<button type="button" onclick="syRun(true)">Synchroniser</button><button type="button" class="secondary" id="syEncBtn" onclick="syEncSetup()"></button><button type="button" class="secondary" onclick="syLogout()">Se déconnecter</button>';
     SY.uiMode="in";
   }
+  const eb=$("syEncBtn");
+  if(eb){eb.style.display=SY.key?"none":"";eb.textContent=SY.needKey?"🔑 Saisir le mot de passe de chiffrement":"🔒 Chiffrer mes données en ligne"}
 }
 function syInit(){
   syLoad();SY.uiMode=null;syUi();
-  if(SY.s)syRun();
+  if(SY.s)syKeyGet().then(()=>{syUi();syRun()});
 }
 setInterval(()=>{if(SY.s&&document.visibilityState==="visible")syRun()},60000);
 document.addEventListener("visibilitychange",()=>{if(SY.s&&document.visibilityState==="visible")syRun()});
